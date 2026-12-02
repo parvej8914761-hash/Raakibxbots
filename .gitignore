@@ -1,0 +1,6 @@
+.env
+upload_bots/
+inf/
+__pycache__/
+*.pyc
+render-env-values.txt
