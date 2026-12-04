@@ -50,7 +50,6 @@ except ValueError:
 
 YOUR_USERNAME = YOUR_USERNAME or '@mainowner_7'
 UPDATE_CHANNEL = UPDATE_CHANNEL or 'https://t.me/maincheapsmmpanel'
-YOUTUBE_CHANNEL = 'https://youtube.com/@rakibmewati0007?si=osCCD_86-geYapw2'
 CHANNEL_USERNAME = '@' + UPDATE_CHANNEL.rstrip('/').split('/')[-1]
 
 BASE_DIR = Path(__file__).parent.absolute()
@@ -83,6 +82,9 @@ bot_stats = {'total_uploads': 0, 'total_downloads': 0, 'total_runs': 0}
 # PHP + ngrok project runtime (tokens are kept in memory only, never written to DB/logs).
 php_setup_state = {}
 php_projects = {}
+admin_input_state = {}  # admin_id -> {'type': 'set'|'addbtn', 'key': str}
+broadcast_state = {}  # admin_id -> {'step': 'text'|'confirm', 'text': str}
+PHP_MAX_HOSTS = int(os.getenv('PHP_MAX_HOSTS', '5'))  # normal users ke liye ek saath max PHP hosts
 PHP_ASSET_EXTENSIONS = {'.php', '.css', '.html', '.htm', '.json', '.txt', '.js', '.png', '.jpg', '.jpeg', '.gif', '.svg', '.ico', '.webp', '.xml'}
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 
@@ -276,39 +278,103 @@ def get_user_file_limit(user_id):
 def format_limit(limit):
     return "Unlimited ♾️" if limit == float('inf') else f"{limit} files"
 
-def get_main_keyboard(user_id):
-    if user_id in admin_ids:
-        keyboard = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="📢 Updates", url=UPDATE_CHANNEL)],
-            [InlineKeyboardButton(text="📤 Upload File", callback_data="upload_file"),
-             InlineKeyboardButton(text="📁 My Files", callback_data="check_files")],
-            [InlineKeyboardButton(text="🔍 Search Files", callback_data="search_files"),
-             InlineKeyboardButton(text="⚡ Bot Speed", callback_data="bot_speed")],
-            [InlineKeyboardButton(text="📊 My Stats", callback_data="statistics"),
-             InlineKeyboardButton(text="👑 Admin Panel", callback_data="admin_panel")],
-            [InlineKeyboardButton(text="🐘 PHP + Ngrok Host", callback_data="php_host")],
-            [InlineKeyboardButton(text="💬 Contact", url=f"https://t.me/{YOUR_USERNAME.replace('@', '')}")]
-        ])
+# ── EDITABLE LINKS / CUSTOM BUTTONS (admin panel se badalte hain) ─────
+bot_settings = {}
+SETTING_LABELS = {
+    'updates': '📢 Support Channel Link',
+    'contact': '👤 Admin / Support User',
+}
+
+def _settings_db():
+    conn = sqlite3.connect(DATABASE_PATH)
+    conn.execute('CREATE TABLE IF NOT EXISTS bot_settings (key TEXT PRIMARY KEY, value TEXT)')
+    conn.execute('CREATE TABLE IF NOT EXISTS force_channels (id INTEGER PRIMARY KEY AUTOINCREMENT, channel_id TEXT, invite_url TEXT, title TEXT)')
+    conn.execute('CREATE TABLE IF NOT EXISTS custom_buttons (id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT, url TEXT)')
+    return conn
+
+def get_setting(key, default=''):
+    if not bot_settings.get('_loaded'):
+        try:
+            conn = _settings_db()
+            for k, v in conn.execute('SELECT key, value FROM bot_settings'):
+                bot_settings[k] = v
+            conn.close()
+        except Exception as exc:
+            logger.error(f"Settings load error: {exc}")
+        bot_settings['_loaded'] = '1'
+    return bot_settings.get(key) or default
+
+def set_setting(key, value):
+    conn = _settings_db()
+    if value is None:
+        conn.execute('DELETE FROM bot_settings WHERE key=?', (key,))
+        bot_settings.pop(key, None)
     else:
-        keyboard = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="📢 Updates Channel", url=UPDATE_CHANNEL)],
-            [InlineKeyboardButton(text="📤 Upload File", callback_data="upload_file"),
-             InlineKeyboardButton(text="📁 My Files", callback_data="check_files")],
-            [InlineKeyboardButton(text="🔍 Search Files", callback_data="search_files"),
-             InlineKeyboardButton(text="⚡ Bot Speed", callback_data="bot_speed")],
-            [InlineKeyboardButton(text="📊 My Stats", callback_data="statistics")],
-            [InlineKeyboardButton(text="💬 Contact Owner", url=f"https://t.me/{YOUR_USERNAME.replace('@', '')}")]
-        ])
-    return keyboard
+        conn.execute('INSERT OR REPLACE INTO bot_settings (key, value) VALUES (?, ?)', (key, value))
+        bot_settings[key] = value
+    conn.commit()
+    conn.close()
+
+def link_updates():
+    return get_setting('updates', UPDATE_CHANNEL)
+
+def link_contact():
+    c = get_setting('contact', YOUR_USERNAME)
+    return c if c.startswith('http') else f"https://t.me/{c.lstrip('@')}"
+
+def get_custom_buttons():
+    try:
+        conn = _settings_db()
+        rows = conn.execute('SELECT id, label, url FROM custom_buttons ORDER BY id').fetchall()
+        conn.close()
+        return rows
+    except Exception:
+        return []
+
+def normalize_setting(key, value):
+    value = value.strip()
+    if key == 'details':
+        return value[:1000] if value else None
+    if key == 'contact':
+        if value.startswith('http'):
+            return value
+        v = value.lstrip('@')
+        return '@' + v if v and ' ' not in v else None
+    if key == 'updates' and value.startswith('@'):
+        value = 'https://t.me/' + value.lstrip('@')
+    return value if value.startswith(('http://', 'https://')) and ' ' not in value else None
+
+def get_main_keyboard(user_id):
+    is_admin = user_id in admin_ids
+    rows = [
+        [InlineKeyboardButton(text="📢 Updates" if is_admin else "📢 Updates Channel", url=link_updates())],
+        [InlineKeyboardButton(text="📤 Upload File", callback_data="upload_file"),
+         InlineKeyboardButton(text="📁 My Files", callback_data="check_files")],
+        [InlineKeyboardButton(text="🔍 Search Files", callback_data="search_files"),
+         InlineKeyboardButton(text="⚡ Bot Speed", callback_data="bot_speed")],
+        [InlineKeyboardButton(text="📊 My Stats", callback_data="statistics")],
+        [InlineKeyboardButton(text="🐘 PHP + Ngrok Host", callback_data="php_host")],
+    ]
+    for bid, label, url in get_custom_buttons():
+        rows.append([InlineKeyboardButton(text=label, url=url)])
+    rows.append([InlineKeyboardButton(text="💬 Contact" if is_admin else "💬 Contact Owner", url=link_contact())])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 def get_admin_panel_keyboard():
-    keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="⏱️ Bot Uptime", callback_data="admin_bot_uptime")],
-        [InlineKeyboardButton(text="👥 Total Users", callback_data="admin_total_users_simple")],
-        [InlineKeyboardButton(text="📝 Logs", callback_data="admin_view_logs")],
-        [InlineKeyboardButton(text="🏠 Main Menu", callback_data="back_to_main")]
+    B = InlineKeyboardButton
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [B(text="⏱️ Uptime", callback_data="admin_bot_uptime"), B(text="👥 Total Users", callback_data="admin_total_users_simple")],
+        [B(text="📂 Users Ki Scripts", callback_data="admin_user_files"), B(text="📁 Total Files", callback_data="admin_total_files")],
+        [B(text="▶️ Running Scripts", callback_data="admin_running_scripts"), B(text="📈 Analytics", callback_data="admin_analytics")],
+        [B(text="🖥️ System Status", callback_data="admin_system_status"), B(text="📢 Broadcast", callback_data="broadcast")],
+        [B(text="➕ Add Admin", callback_data="admin_add_admin"), B(text="➖ Remove Admin", callback_data="admin_remove_admin")],
+        [B(text="🚫 Ban User", callback_data="admin_ban_user"), B(text="✅ Unban User", callback_data="admin_unban_user")],
+        [B(text="🔒 Lock/Unlock Bot", callback_data="lock_bot"), B(text="🧹 Clean Files", callback_data="admin_clean_files")],
+        [B(text="💾 Full Backup (All Data)", callback_data="admin_backupall"), B(text="♻️ Restore All Data", callback_data="admin_restoreall")],
+        [B(text="📝 Logs", callback_data="admin_view_logs"), B(text="⚙️ Admin & Channel", callback_data="admin_settings")],
+        [B(text="📡 Force Join", callback_data="admin_fchannels"), B(text="🔘 Custom Buttons", callback_data="admin_buttons")],
+        [B(text="🔄 Restart Bot", callback_data="admin_restart_bot"), B(text="🏠 Main Menu", callback_data="back_to_main")],
     ])
-    return keyboard
 
 def build_welcome_text(user_id: int, full_name: str) -> str:
     return f"""╔═══════════════════════╗
@@ -336,8 +402,7 @@ def build_welcome_text(user_id: int, full_name: str) -> str:
 ℹ️ <b>Help &amp; Support</b> — Get assistance
 
 ━━━━━━━━━━━━━━━━━━━━
-📢 <b>Updates:</b> {UPDATE_CHANNEL}
-🎥 <b>YouTube:</b> {YOUTUBE_CHANNEL}
+📢 <b>Updates:</b> {link_updates()}
 
 ⚡ <b>Developed by</b> raakib__khnn
 🔒 <b>Version:</b> 7.0"""
@@ -730,11 +795,25 @@ Is bot mein <b>koi premium plan nahi</b> hai.
 Help chahiye? Owner se contact karo 💬
 """
     back_keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="💬 Contact Owner", url=f"https://t.me/{YOUR_USERNAME.replace('@', '')}")],
+        [InlineKeyboardButton(text="💬 Contact Owner", url=link_contact())],
         [InlineKeyboardButton(text="🏠 Main Menu", callback_data="back_to_main")]
     ])
     await callback.message.edit_text(text, reply_markup=back_keyboard, parse_mode="HTML")
     await callback.answer()
+
+@dp.message(Command("admin"))
+async def cmd_admin_panel(message: types.Message):
+    # Sirf admin ke liye. Normal user ko kuch reply nahi jata (command chhupi rehti hai).
+    if message.from_user.id not in admin_ids:
+        return
+    text = """
+╔═══════════════════════╗
+    👑 <b>ADMIN PANEL</b> 👑
+╚═══════════════════════╝
+
+Select an option below 👇
+"""
+    await message.answer(text, reply_markup=get_admin_panel_keyboard(), parse_mode="HTML")
 
 @dp.callback_query(F.data == "admin_panel")
 async def callback_admin_panel(callback: types.CallbackQuery):
@@ -881,6 +960,10 @@ async def callback_file_info(callback: types.CallbackQuery):
 @dp.message(F.document)
 async def handle_document(message: types.Message):
     user_id = message.from_user.id
+    _ais = admin_input_state.get(user_id)
+    if _ais and _ais.get('type') == 'restoreall' and user_id == OWNER_ID:
+        await _restore_all(message)
+        return
     
     if user_id in banned_users:
         await message.answer("🚫 You are banned from using this bot!")
@@ -1162,6 +1245,11 @@ async def callback_stop_script(callback: types.CallbackQuery):
     
     if script_key not in bot_scripts:
         await callback.answer("❌ Script not found or already stopped!", show_alert=True)
+        return
+    
+    caller_id = callback.from_user.id
+    if caller_id not in admin_ids and bot_scripts[script_key].get('script_owner_id') != caller_id:
+        await callback.answer("❌ Ye aapki script nahi hai!", show_alert=True)
         return
     
     try:
@@ -1466,41 +1554,6 @@ async def callback_admin_running_scripts(callback: types.CallbackQuery):
     await callback.message.edit_text(text, reply_markup=back_keyboard, parse_mode="HTML")
     await callback.answer()
 
-@dp.callback_query(F.data == "admin_premium_users")
-async def callback_admin_premium_users(callback: types.CallbackQuery):
-    if callback.from_user.id not in admin_ids:
-        await callback.answer("❌ Admin only!", show_alert=True)
-        return
-    
-    premium_users = [(u, data) for u, data in user_subscriptions.items() if data['expiry'] > datetime.now()]
-    
-    if not premium_users:
-        text = """
-╔═══════════════════════╗
-    💎 <b>PREMIUM USERS</b> 💎
-╚═══════════════════════╝
-
-No active premium subscriptions.
-"""
-    else:
-        text = f"""
-╔═══════════════════════╗
-    💎 <b>PREMIUM ({len(premium_users)})</b> 💎
-╚═══════════════════════╝
-
-"""
-        for user_id, data in premium_users:
-            expiry_date = data['expiry'].strftime('%Y-%m-%d')
-            text += f"💎 User <code>{user_id}</code>\n   Expires: {expiry_date}\n\n"
-    
-    back_keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="➕ Add Premium", callback_data="add_premium")],
-        [InlineKeyboardButton(text="🔙 Admin Panel", callback_data="admin_panel")]
-    ])
-    
-    await callback.message.edit_text(text, reply_markup=back_keyboard, parse_mode="HTML")
-    await callback.answer()
-
 @dp.callback_query(F.data == "admin_analytics")
 async def callback_admin_analytics(callback: types.CallbackQuery):
     if callback.from_user.id not in admin_ids:
@@ -1521,10 +1574,6 @@ async def callback_admin_analytics(callback: types.CallbackQuery):
 📁 Total Files: {sum(len(files) for files in user_files.values())}
 🚀 Running Now: {len(bot_scripts)}
 ⭐ Total Favorites: {sum(len(favs) for favs in user_favorites.values())}
-
-<b>💎 PREMIUM:</b>
-Active: {len([u for u in user_subscriptions if user_subscriptions[u]['expiry'] > datetime.now()])}
-Expired: {len([u for u in user_subscriptions if user_subscriptions[u]['expiry'] <= datetime.now()])}
 
 <b>🛡️ SECURITY:</b>
 Banned Users: {len(banned_users)}
@@ -1582,118 +1631,6 @@ Uptime: ✅ Online
     await callback.message.edit_text(text, reply_markup=back_keyboard, parse_mode="HTML")
     await callback.answer()
 
-@dp.callback_query(F.data == "admin_add_admin")
-async def callback_admin_add_admin(callback: types.CallbackQuery):
-    if callback.from_user.id not in admin_ids:
-        await callback.answer("❌ Admin only!", show_alert=True)
-        return
-    
-    text = """
-╔═══════════════════════╗
-    ➕ <b>ADD ADMIN</b> ➕
-╚═══════════════════════╝
-
-To add a new admin, use:
-<code>/addadmin USER_ID</code>
-
-<b>Example:</b>
-<code>/addadmin 123456789</code>
-
-The user will get full admin privileges!
-"""
-    
-    back_keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🔙 Admin Panel", callback_data="admin_panel")]
-    ])
-    
-    await callback.message.edit_text(text, reply_markup=back_keyboard, parse_mode="HTML")
-    await callback.answer()
-
-@dp.callback_query(F.data == "admin_remove_admin")
-async def callback_admin_remove_admin(callback: types.CallbackQuery):
-    if callback.from_user.id not in admin_ids:
-        await callback.answer("❌ Admin only!", show_alert=True)
-        return
-    
-    text = f"""
-╔═══════════════════════╗
-    ➖ <b>REMOVE ADMIN</b> ➖
-╚═══════════════════════╝
-
-<b>Current Admins ({len(admin_ids)}):</b>
-
-"""
-    
-    for admin_id in admin_ids:
-        text += f"👑 <code>{admin_id}</code>\n"
-    
-    text += "\n<b>To remove:</b>\n<code>/removeadmin USER_ID</code>"
-    
-    back_keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🔙 Admin Panel", callback_data="admin_panel")]
-    ])
-    
-    await callback.message.edit_text(text, reply_markup=back_keyboard, parse_mode="HTML")
-    await callback.answer()
-
-@dp.callback_query(F.data == "admin_ban_user")
-async def callback_admin_ban_user(callback: types.CallbackQuery):
-    if callback.from_user.id not in admin_ids:
-        await callback.answer("❌ Admin only!", show_alert=True)
-        return
-    
-    text = f"""
-╔═══════════════════════╗
-    🚫 <b>BAN USER</b> 🚫
-╚═══════════════════════╝
-
-<b>Currently Banned:</b> {len(banned_users)} users
-
-To ban a user, use:
-<code>/ban USER_ID REASON</code>
-
-<b>Example:</b>
-<code>/ban 123456789 Spam</code>
-
-Banned users cannot use the bot!
-"""
-    
-    back_keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🔙 Admin Panel", callback_data="admin_panel")]
-    ])
-    
-    await callback.message.edit_text(text, reply_markup=back_keyboard, parse_mode="HTML")
-    await callback.answer()
-
-@dp.callback_query(F.data == "admin_unban_user")
-async def callback_admin_unban_user(callback: types.CallbackQuery):
-    if callback.from_user.id not in admin_ids:
-        await callback.answer("❌ Admin only!", show_alert=True)
-        return
-    
-    text = f"""
-╔═══════════════════════╗
-    ✅ <b>UNBAN USER</b> ✅
-╚═══════════════════════╝
-
-<b>Banned Users:</b> {len(banned_users)}
-
-"""
-    
-    if banned_users:
-        text += "<b>List:</b>\n"
-        for ban_id in list(banned_users)[:10]:
-            text += f"🚫 <code>{ban_id}</code>\n"
-    
-    text += "\n<b>To unban:</b>\n<code>/unban USER_ID</code>"
-    
-    back_keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🔙 Admin Panel", callback_data="admin_panel")]
-    ])
-    
-    await callback.message.edit_text(text, reply_markup=back_keyboard, parse_mode="HTML")
-    await callback.answer()
-
 @dp.callback_query(F.data == "lock_bot")
 async def callback_lock_bot(callback: types.CallbackQuery):
     global bot_locked
@@ -1713,61 +1650,68 @@ async def callback_broadcast(callback: types.CallbackQuery):
     if callback.from_user.id not in admin_ids:
         await callback.answer("❌ Admin only!", show_alert=True)
         return
-    
+    broadcast_state[callback.from_user.id] = {'step': 'text'}
+    recipients = sum(1 for u in active_users if u not in banned_users)
     text = f"""
 ╔═══════════════════════╗
     📢 <b>BROADCAST</b> 📢
 ╚═══════════════════════╝
 
-Send a message to all users!
+Ab wo message bhejo jo sab users ko bhejna hai.
 
-<b>Total Recipients:</b> {len(active_users)}
+👥 <b>Recipients:</b> {recipients}
 
-<b>Command:</b>
-<code>/broadcast Your message here</code>
-
-⚠️ Use this feature responsibly!
+Cancel karne ke liye /cancel
 """
-    
     back_keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🔙 Admin Panel", callback_data="admin_panel")]
+        [InlineKeyboardButton(text="❌ Cancel", callback_data="bc_cancel")]
     ])
-    
     await callback.message.edit_text(text, reply_markup=back_keyboard, parse_mode="HTML")
     await callback.answer()
 
-@dp.callback_query(F.data == "add_premium")
-async def callback_add_premium(callback: types.CallbackQuery):
+@dp.callback_query(F.data == "bc_cancel")
+async def callback_broadcast_cancel(callback: types.CallbackQuery):
     if callback.from_user.id not in admin_ids:
         await callback.answer("❌ Admin only!", show_alert=True)
         return
-    
-    text = """
-╔═══════════════════════╗
-    💎 <b>ADD PREMIUM</b> 💎
-╚═══════════════════════╝
-
-Give premium access to users!
-
-<b>Command:</b>
-<code>/addpremium USER_ID DAYS</code>
-
-<b>Examples:</b>
-<code>/addpremium 123456789 30</code> (30 days)
-<code>/addpremium 987654321 7</code> (7 days)
-
-Premium benefits:
-• 50 file limit (vs 20)
-• Priority support
-• Premium badge
-"""
-    
-    back_keyboard = InlineKeyboardMarkup(inline_keyboard=[
+    broadcast_state.pop(callback.from_user.id, None)
+    await callback.message.edit_text("❌ Broadcast cancel kar diya.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🔙 Admin Panel", callback_data="admin_panel")]
-    ])
-    
-    await callback.message.edit_text(text, reply_markup=back_keyboard, parse_mode="HTML")
+    ]))
     await callback.answer()
+
+@dp.callback_query(F.data == "bc_send")
+async def callback_broadcast_send(callback: types.CallbackQuery):
+    admin_id = callback.from_user.id
+    if admin_id not in admin_ids:
+        await callback.answer("❌ Admin only!", show_alert=True)
+        return
+    st = broadcast_state.pop(admin_id, None)
+    if not st or st.get('step') != 'confirm' or not st.get('text'):
+        await callback.answer("Pehle message bhejo.", show_alert=True)
+        return
+    await callback.answer("Broadcast shuru...")
+    recipients = [u for u in list(active_users) if u not in banned_users]
+    status = await callback.message.edit_text(f"📢 Bhej raha hoon... 0/{len(recipients)}")
+    body = f"📢 <b>Announcement:</b>\n\n{html_lib.escape(st['text'])}"
+    sent = failed = 0
+    for i, uid in enumerate(recipients, 1):
+        try:
+            await bot.send_message(uid, body, parse_mode="HTML")
+            sent += 1
+        except Exception:
+            failed += 1
+        await asyncio.sleep(0.05)
+        if i % 50 == 0:
+            try:
+                await status.edit_text(f"📢 Bhej raha hoon... {i}/{len(recipients)}")
+            except Exception:
+                pass
+    await status.edit_text(
+        f"✅ <b>Broadcast Complete!</b>\n\n✅ Sent: {sent}\n❌ Failed: {failed}",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔙 Admin Panel", callback_data="admin_panel")]])
+    )
 
 @dp.callback_query(F.data == "admin_clean_files")
 async def callback_admin_clean_files(callback: types.CallbackQuery):
@@ -1957,49 +1901,6 @@ async def cmd_remove_admin(message: types.Message):
         await message.answer("❌ Invalid USER_ID!")
     except Exception as e:
         logger.error(f"Error removing admin: {e}")
-        await message.answer(f"❌ Error: {str(e)}")
-
-@dp.message(Command("addpremium"))
-async def cmd_add_premium(message: types.Message):
-    if message.from_user.id not in admin_ids:
-        await message.answer("❌ Permission denied!")
-        return
-    
-    try:
-        args = message.text.split()
-        if len(args) != 3:
-            await message.answer("Usage: /addpremium USER_ID DAYS")
-            return
-        
-        user_id = int(args[1])
-        days = int(args[2])
-        
-        if days <= 0:
-            await message.answer("❌ Days must be greater than 0!")
-            return
-        
-        expiry = datetime.now() + timedelta(days=days)
-        user_subscriptions[user_id] = {'expiry': expiry}
-        
-        conn = sqlite3.connect(DATABASE_PATH)
-        c = conn.cursor()
-        c.execute('INSERT OR REPLACE INTO subscriptions (user_id, expiry) VALUES (?, ?)',
-                  (user_id, expiry.isoformat()))
-        conn.commit()
-        conn.close()
-        
-        await message.answer(
-            f"✅ <b>Premium Added!</b>\n\n"
-            f"User: <code>{user_id}</code>\n"
-            f"Duration: {days} days\n"
-            f"Expires: {expiry.strftime('%Y-%m-%d %H:%M')}",
-            parse_mode="HTML"
-        )
-        
-    except ValueError:
-        await message.answer("❌ Invalid input!")
-    except Exception as e:
-        logger.error(f"Error adding premium: {e}")
         await message.answer(f"❌ Error: {str(e)}")
 
 @dp.message(Command("ban"))
@@ -2507,382 +2408,4 @@ footer{text-align:center;color:#6b7785;padding:28px 10px;font-size:13px;border-t
 <div class="f"><h3>🆓 Totally Free</h3><p>Unlimited uploads, sabke liye same features.</p></div></div></section>
 <section id="how"><h2>Kaise use karein</h2>
 <div class="step"><div class="num">1</div><div><b>Bot kholo</b><br><span style="color:#9aa7b5">Telegram pe bot open karke /start dabao.</span></div></div>
-<div class="step"><div class="num">2</div><div><b>File upload karo</b><br><span style="color:#9aa7b5">Apni .py, .js ya .zip file bhejo.</span></div></div>
-<div class="step"><div class="num">3</div><div><b>Run dabao</b><br><span style="color:#9aa7b5">Bot chalu, aur stop bhi kabhi bhi kar sakte ho.</span></div></div></section>
-<section id="faq"><h2>FAQ</h2>
-<details><summary>Kya ye sach mein free hai?</summary><p>Haan, koi premium plan ya upload limit nahi hai.</p></details>
-<details><summary>Kaunsi files chalti hain?</summary><p>Python (.py), Node.js (.js) aur ZIP projects.</p></details>
-<details><summary>Problem aaye to?</summary><p>Telegram pe owner @mainowner_7 se contact karo.</p></details></section>
-<section><div class="cta"><h2 style="margin-bottom:8px">Ready to host? 🚀</h2><p style="color:#9aa7b5;margin:0 0 16px">Abhi Telegram pe bot kholo.</p><a class="btn p" href="__BOTLINK__">Open Bot</a></div></section>
-<footer>Developed by <b> Rakib</b><br><a href="__YT__">YouTube</a>&bull;<a href="__CHANNEL__">Telegram Channel</a>&bull;<a href="https://t.me/__OWNER__">Contact</a></footer></body></html>"""
-
-async def landing_page(request):
-    global _BOT_USERNAME
-    if not _BOT_USERNAME:
-        try:
-            _BOT_USERNAME = (await bot.get_me()).username
-        except Exception:
-            _BOT_USERNAME = ''
-    ch = UPDATE_CHANNEL if UPDATE_CHANNEL.startswith('http') else 'https://t.me/' + UPDATE_CHANNEL.lstrip('@')
-    page = (LANDING_HTML.replace('__BOTLINK__', f'https://t.me/{_BOT_USERNAME}' if _BOT_USERNAME else ch)
-            .replace('__CHANNEL__', html_lib.escape(ch)).replace('__YT__', html_lib.escape(YOUTUBE_CHANNEL))
-            .replace('__OWNER__', html_lib.escape(YOUR_USERNAME.lstrip('@')))
-            .replace('__USERS__', str(len(active_users))).replace('__RUNNING__', str(len(_running_list())))
-            .replace('__FILES__', str(sum(len(f) for f in user_files.values()))))
-    return web.Response(text=page, content_type='text/html')
-
-async def keep_alive():
-    """Render free service ko sone se bachane ke liye khud ko ping karta hai"""
-    url = os.getenv('RENDER_EXTERNAL_URL')
-    if not url:
-        return
-    await asyncio.sleep(60)
-    while True:
-        try:
-            async with aiohttp.ClientSession() as session:
-                async with session.get(url + '/health', timeout=aiohttp.ClientTimeout(total=20)) as r:
-                    logger.info(f"Keep-alive ping: {r.status}")
-        except Exception as e:
-            logger.warning(f"Keep-alive failed: {e}")
-        await asyncio.sleep(600)  # har 10 minute
-
-async def web_server():
-    app = web.Application()
-    
-    async def health(request):
-        return web.Response(text="ok")
-    
-    app.router.add_get('/', landing_page)
-    app.router.add_get('/health', health)
-    app.router.add_get('/admin', admin_page)
-    app.router.add_get('/admin/api', panel_api)
-    app.router.add_post('/admin/action', panel_action)
-    
-    runner = web.AppRunner(app)
-    await runner.setup()
-    port = int(os.getenv('PORT', 5000))
-    site = web.TCPSite(runner, '0.0.0.0', port)
-    await site.start()
-    logger.info(f"🌐 Web server started on port {port}")
-
-def _normalize_ngrok_domain(raw_domain: str) -> str:
-    """Accept a reserved ngrok hostname or full https URL and return hostname only."""
-    from urllib.parse import urlparse
-    value = (raw_domain or '').strip()
-    if not value:
-        raise ValueError('Domain khali hai.')
-    if '://' in value:
-        parsed = urlparse(value)
-        value = parsed.netloc or parsed.path
-    value = value.split('/')[0].split(':')[0].strip().lower().rstrip('.')
-    if not re.fullmatch(r'(?=.{1,253}$)[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?', value):
-        raise ValueError('Domain format sahi nahi hai. Example: my-name.ngrok-free.app')
-    if '..' in value or value.startswith('.') or value.endswith('.'):
-        raise ValueError('Domain format sahi nahi hai.')
-    return value
-
-
-def _terminate_process(proc, timeout=4):
-    if not proc:
-        return
-    try:
-        if proc.poll() is None:
-            parent = psutil.Process(proc.pid)
-            for child in parent.children(recursive=True):
-                try:
-                    child.terminate()
-                except Exception:
-                    pass
-            try:
-                parent.terminate()
-                parent.wait(timeout=timeout)
-            except Exception:
-                try:
-                    parent.kill()
-                except Exception:
-                    pass
-    except Exception:
-        try:
-            proc.terminate()
-        except Exception:
-            pass
-
-
-def _stop_php_project(user_id, forget=True):
-    info = php_projects.get(user_id)
-    if not info:
-        return False
-    # Stop tunnel first, then PHP polling worker and web server.
-    for key in ('tunnel_process', 'bot_process', 'web_process'):
-        _terminate_process(info.get(key))
-    for key in ('tunnel_log', 'bot_log', 'web_log'):
-        handle = info.get(key)
-        try:
-            if handle and not handle.closed:
-                handle.close()
-        except Exception:
-            pass
-    if forget:
-        php_projects.pop(user_id, None)
-    return True
-
-
-async def _start_php_project(user_id: int, token: str, domain: str):
-    """Start PHP's web server, ngrok reserved domain and optional bot.php polling process."""
-    user_folder = UPLOAD_BOTS_DIR / str(user_id)
-    project_dir = user_folder / 'php_project'
-    project_dir.mkdir(parents=True, exist_ok=True)
-
-    # Backwards compatibility: stage PHP/assets previously uploaded to the user root.
-    for candidate in user_folder.iterdir():
-        if candidate.is_file() and candidate.suffix.lower() in PHP_ASSET_EXTENSIONS:
-            shutil.copy2(candidate, project_dir / candidate.name)
-
-    php_files = list(project_dir.glob('*.php'))
-    if not php_files:
-        raise RuntimeError('php_project mein koi .php file nahi mili. Pehle admin.php, bot.php, config.php, index.php upload karein.')
-    if not shutil.which('php'):
-        raise RuntimeError('PHP runtime installed nahi hai. Dockerfile rebuild/redeploy karein.')
-    if not shutil.which('ngrok'):
-        raise RuntimeError('ngrok binary nahi mila. Docker image rebuild/redeploy karein.')
-
-    _stop_php_project(user_id)
-    # Avoid low privileged users starting arbitrary public services with someone else's token.
-    port = 20000 + (int(user_id) % 30000)
-    web_log = open(user_folder / 'php-web.log', 'a', encoding='utf-8')
-    web_proc = subprocess.Popen(
-        ['php', '-S', f'0.0.0.0:{port}', '-t', str(project_dir)],
-        cwd=str(project_dir), stdout=web_log, stderr=web_log,
-        stdin=subprocess.DEVNULL, start_new_session=True,
-        env={**os.environ, 'PHP_CLI_SERVER_WORKERS': '2'}
-    )
-    await asyncio.sleep(1.2)
-    if web_proc.poll() is not None:
-        web_log.flush()
-        web_log.close()
-        raise RuntimeError('PHP server start nahi hua. php-web.log check karein.')
-
-    tunnel_log = open(user_folder / 'ngrok.log', 'a', encoding='utf-8')
-    tunnel_env = {**os.environ, 'NGROK_AUTHTOKEN': token, 'HOME': str(user_folder)}
-    tunnel_proc = subprocess.Popen(
-        ['ngrok', 'http', str(port), '--url', f'https://{domain}'],
-        cwd=str(user_folder), env=tunnel_env,
-        stdout=tunnel_log, stderr=tunnel_log, stdin=subprocess.DEVNULL,
-        start_new_session=True
-    )
-    await asyncio.sleep(4)
-    if tunnel_proc.poll() is not None:
-        tunnel_log.flush()
-        try:
-            tunnel_log.close()
-        except Exception:
-            pass
-        _terminate_process(web_proc)
-        web_log.close()
-        try:
-            tail = (user_folder / 'ngrok.log').read_text(encoding='utf-8', errors='replace')[-1200:]
-        except Exception:
-            tail = ''
-        # Do not include token in error text/logs.
-        raise RuntimeError('Ngrok tunnel start nahi hua. Token/domain account mein verify karein.\n' + tail[-900:])
-
-    bot_proc = None
-    bot_log = None
-    bot_file = project_dir / 'bot.php'
-    if bot_file.exists():
-        bot_log = open(user_folder / 'php-bot.log', 'a', encoding='utf-8')
-        bot_proc = subprocess.Popen(
-            ['php', str(bot_file)], cwd=str(project_dir),
-            stdout=bot_log, stderr=bot_log, stdin=subprocess.DEVNULL,
-            start_new_session=True, env={**os.environ, 'APP_PUBLIC_URL': f'https://{domain}'}
-        )
-
-    php_projects[user_id] = {
-        'domain': domain, 'url': f'https://{domain}', 'port': port,
-        'project_dir': str(project_dir), 'token': token,
-        'web_process': web_proc, 'tunnel_process': tunnel_proc,
-        'bot_process': bot_proc, 'web_log': web_log,
-        'tunnel_log': tunnel_log, 'bot_log': bot_log,
-        'started_at': datetime.now()
-    }
-    return php_projects[user_id]
-
-
-@dp.callback_query(F.data == 'php_host')
-async def callback_php_host(callback: types.CallbackQuery):
-    user_id = callback.from_user.id
-    if user_id not in admin_ids:
-        await callback.answer('PHP hosting setup sirf bot owner/admin kar sakta hai.', show_alert=True)
-        return
-    project_dir = UPLOAD_BOTS_DIR / str(user_id) / 'php_project'
-    project_dir.mkdir(parents=True, exist_ok=True)
-    # Include legacy uploads in the dedicated project directory.
-    for candidate in (UPLOAD_BOTS_DIR / str(user_id)).iterdir():
-        if candidate.is_file() and candidate.suffix.lower() in PHP_ASSET_EXTENSIONS:
-            shutil.copy2(candidate, project_dir / candidate.name)
-    if not list(project_dir.glob('*.php')):
-        await callback.answer('Pehle apni PHP files upload karein.', show_alert=True)
-        return
-    php_setup_state[user_id] = {'step': 'token'}
-    await callback.message.answer(
-        '🔐 <b>Ngrok setup</b>\n\nApna ngrok <b>authtoken</b> bhejein. Token ko bot log/database mein save nahi kiya jayega; ye sirf current process ki memory mein rahega.\n\n⚠️ Sirf private chat mein bhejein. Bot aapke token message ko delete karne ki koshish karega.\n\nCancel karne ke liye /cancel use karein.',
-        parse_mode='HTML'
-    )
-    await callback.answer()
-
-
-@dp.message(Command('phphost'))
-async def cmd_php_host(message: types.Message):
-    if message.from_user.id not in admin_ids:
-        await message.answer('PHP hosting setup sirf bot owner/admin ke liye hai.')
-        return
-    project_dir = UPLOAD_BOTS_DIR / str(message.from_user.id) / 'php_project'
-    project_dir.mkdir(parents=True, exist_ok=True)
-    for candidate in (UPLOAD_BOTS_DIR / str(message.from_user.id)).iterdir():
-        if candidate.is_file() and candidate.suffix.lower() in PHP_ASSET_EXTENSIONS:
-            shutil.copy2(candidate, project_dir / candidate.name)
-    if not list(project_dir.glob('*.php')):
-        await message.answer('Pehle admin.php, bot.php, config.php, index.php upload karein; phir /phphost bhejein.')
-        return
-    php_setup_state[message.from_user.id] = {'step': 'token'}
-    await message.answer('🔐 Apna ngrok authtoken bhejein. Token save/log nahi hoga; /cancel se cancel karein.')
-
-
-@dp.message(Command('cancel'))
-async def cmd_cancel_php_setup(message: types.Message):
-    php_setup_state.pop(message.from_user.id, None)
-    await message.answer('PHP/ngrok setup cancel kar diya.')
-
-
-@dp.callback_query(F.data == 'php_status')
-async def callback_php_status(callback: types.CallbackQuery):
-    user_id = callback.from_user.id
-    if user_id not in admin_ids:
-        await callback.answer('Not authorized.', show_alert=True)
-        return
-    info = php_projects.get(user_id)
-    if not info:
-        await callback.answer('PHP project currently stopped.', show_alert=True)
-        return
-    def pstate(key):
-        proc = info.get(key)
-        return '🟢 Running' if proc and proc.poll() is None else ('⚪ Not configured' if proc is None else '🔴 Stopped')
-    await callback.message.answer(
-        f"🌐 <b>PHP Project Status</b>\n\nURL: {info['url']}\nWeb server: {pstate('web_process')}\nNgrok: {pstate('tunnel_process')}\nPHP bot.php polling: {pstate('bot_process')}\nPort: <code>{info['port']}</code>",
-        parse_mode='HTML', reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text='🔄 Restart PHP Host', callback_data='php_restart'), InlineKeyboardButton(text='🛑 Stop PHP Host', callback_data='php_stop')],
-            [InlineKeyboardButton(text='📋 PHP Logs', callback_data='php_logs')]
-        ])
-    )
-    await callback.answer()
-
-
-@dp.callback_query(F.data == 'php_stop')
-async def callback_php_stop(callback: types.CallbackQuery):
-    if callback.from_user.id not in admin_ids:
-        await callback.answer('Not authorized.', show_alert=True)
-        return
-    stopped = _stop_php_project(callback.from_user.id)
-    await callback.answer('PHP host stopped.' if stopped else 'PHP host already stopped.', show_alert=True)
-    await callback.message.answer('🛑 PHP web server, ngrok tunnel aur bot.php polling process stop kar diye.')
-
-
-@dp.callback_query(F.data == 'php_restart')
-async def callback_php_restart(callback: types.CallbackQuery):
-    user_id = callback.from_user.id
-    if user_id not in admin_ids:
-        await callback.answer('Not authorized.', show_alert=True)
-        return
-    info = php_projects.get(user_id)
-    if not info:
-        await callback.answer('Pehle /phphost se setup karein.', show_alert=True)
-        return
-    token, domain = info['token'], info['domain']
-    try:
-        await callback.answer('Restarting...')
-        new_info = await _start_php_project(user_id, token, domain)
-        await callback.message.answer(f"✅ PHP host restart ho gaya: {new_info['url']}")
-    except Exception as exc:
-        await callback.message.answer(f'❌ Restart failed: {str(exc)[:1500]}')
-
-
-@dp.callback_query(F.data == 'php_logs')
-async def callback_php_logs(callback: types.CallbackQuery):
-    user_id = callback.from_user.id
-    if user_id not in admin_ids:
-        await callback.answer('Not authorized.', show_alert=True)
-        return
-    folder = UPLOAD_BOTS_DIR / str(user_id)
-    chunks = []
-    for title, filename in [('PHP web server', 'php-web.log'), ('Ngrok', 'ngrok.log'), ('PHP bot.php', 'php-bot.log')]:
-        p = folder / filename
-        if p.exists():
-            try:
-                content = p.read_text(encoding='utf-8', errors='replace')[-1800:]
-            except Exception:
-                content = 'Log read nahi ho paya.'
-            chunks.append(f'<b>{title}</b>\n<pre>{html_lib.escape(content[-1300:])}</pre>')
-    text = '\n\n'.join(chunks) or 'Abhi PHP logs nahi mile.'
-    await callback.message.answer(text[:3900], parse_mode='HTML')
-    await callback.answer()
-
-
-@dp.message(F.text)
-async def handle_php_setup_text(message: types.Message):
-    user_id = message.from_user.id
-    state = php_setup_state.get(user_id)
-    if not state or message.text.startswith('/'):
-        return
-    if user_id not in admin_ids:
-        php_setup_state.pop(user_id, None)
-        return
-    value = message.text.strip()
-    if state.get('step') == 'token':
-        if len(value) < 12 or any(ch.isspace() for ch in value):
-            await message.answer('❌ Token format sahi nahi lag raha. Ngrok dashboard se authtoken copy karke bhejein, ya /cancel karein.')
-            return
-        state['token'] = value
-        state['step'] = 'domain'
-        try:
-            await message.delete()
-        except Exception:
-            pass
-        await message.answer('✅ Token receive ho gaya. Ab apna reserved/static ngrok domain bhejein, jaise <code>my-domain.ngrok-free.app</code> ya poora https URL.', parse_mode='HTML')
-        return
-    if state.get('step') == 'domain':
-        try:
-            domain = _normalize_ngrok_domain(value)
-        except ValueError as exc:
-            await message.answer(f'❌ {html_lib.escape(str(exc))}')
-            return
-        token = state.get('token', '')
-        php_setup_state.pop(user_id, None)
-        try:
-            status = await message.answer('⏳ PHP server aur ngrok tunnel start ho rahe hain...')
-            info = await _start_php_project(user_id, token, domain)
-            try:
-                await status.edit_text(
-                    f"✅ <b>PHP HOST STARTED</b>\n\n🌐 Website: {info['url']}\n📁 Project: <code>php_project/</code>\n🐘 PHP web server: Running\n🔗 Ngrok: Running\n{'🤖 bot.php polling: Running' if info.get('bot_process') and info['bot_process'].poll() is None else 'ℹ️ bot.php nahi mila; sirf web server start hua.'}\n\nAgar config.php mein domain chahiye, usmein <code>https://{html_lib.escape(domain)}</code> set karein.",
-                    parse_mode='HTML', reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                        [InlineKeyboardButton(text='🌍 Open Website', url=info['url'])],
-                        [InlineKeyboardButton(text='📊 Status', callback_data='php_status'), InlineKeyboardButton(text='🛑 Stop', callback_data='php_stop')],
-                        [InlineKeyboardButton(text='📋 Logs', callback_data='php_logs'), InlineKeyboardButton(text='🔄 Restart', callback_data='php_restart')]
-                    ])
-                )
-            except Exception:
-                await message.answer(f"PHP host start ho gaya: {info['url']}")
-        except Exception as exc:
-            logger.error('PHP host start failed for user %s: %s', user_id, str(exc)[:500])
-            await message.answer(f'❌ PHP host start nahi hua:\n<pre>{html_lib.escape(str(exc)[:2500])}</pre>', parse_mode='HTML')
-
-
-async def main():
-    logger.info("🚀 Starting Advanced File Host Bot...")
-    
-    asyncio.create_task(web_server())
-    asyncio.create_task(keep_alive())
-    
-    await dp.start_polling(bot)
-
-if __name__ == "__main__":
-    asyncio.run(main())
+<div class="step"><div class="num">2</div><div><b>File upload karo</b><br><span style="color:#9aa7b5">Apni .py, .js ya .zip file bhejo.</
