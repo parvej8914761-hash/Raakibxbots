@@ -55,7 +55,6 @@ except ValueError:
 
 YOUR_USERNAME = YOUR_USERNAME or '@mainowner_7'
 UPDATE_CHANNEL = UPDATE_CHANNEL or 'https://t.me/maincheapsmmpanel'
-YOUTUBE_CHANNEL = 'https://youtube.com/@rakibmewati0007?si=osCCD_86-geYapw2'
 CHANNEL_USERNAME = '@' + UPDATE_CHANNEL.rstrip('/').split('/')[-1]
 
 BASE_DIR = Path(__file__).parent.absolute()
